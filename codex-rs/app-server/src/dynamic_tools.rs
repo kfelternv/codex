@@ -1,36 +1,51 @@
 use codex_app_server_protocol::DynamicToolCallOutputContentItem;
 use codex_app_server_protocol::DynamicToolCallResponse;
+use codex_app_server_protocol::RequestId;
 use codex_core::CodexThread;
 use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem as CoreDynamicToolCallOutputContentItem;
 use codex_protocol::dynamic_tools::DynamicToolResponse as CoreDynamicToolResponse;
 use codex_protocol::protocol::Op;
 use std::sync::Arc;
 use tokio::sync::oneshot;
+use tokio::time::timeout;
 use tracing::error;
 
 use crate::image_url::REMOTE_IMAGE_URL_ERROR;
 use crate::image_url::is_remote_image_url;
 use crate::outgoing_message::ClientRequestResult;
+use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 use crate::server_request_error::is_turn_transition_server_request_error;
 
 const INVALID_AUDIO_URL_ERROR: &str = "audio URLs must use an inline data URL";
 
 pub(crate) async fn on_call_response(
     call_id: String,
+    pending_request_id: RequestId,
     receiver: oneshot::Receiver<ClientRequestResult>,
     conversation: Arc<CodexThread>,
+    outgoing: ThreadScopedOutgoingMessageSender,
 ) {
-    let response = receiver.await;
+    let timeout_duration = conversation.config().await.dynamic_tool_timeout;
+    let response = timeout(timeout_duration, receiver).await;
     let (response, _error) = match response {
-        Ok(Ok(value)) => decode_response(value),
-        Ok(Err(err)) if is_turn_transition_server_request_error(&err) => return,
-        Ok(Err(err)) => {
+        Ok(Ok(Ok(value))) => decode_response(value),
+        Ok(Ok(Err(err))) if is_turn_transition_server_request_error(&err) => return,
+        Ok(Ok(Err(err))) => {
             error!("request failed with client error: {err:?}");
             fallback_response("dynamic tool request failed")
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             error!("request failed: {err:?}");
             fallback_response("dynamic tool request failed")
+        }
+        Err(_) => {
+            outgoing.cancel_request(&pending_request_id).await;
+            error!(
+                call_id,
+                timeout_ms = timeout_duration.as_millis(),
+                "dynamic tool request timed out"
+            );
+            fallback_response("dynamic tool request timed out")
         }
     };
 

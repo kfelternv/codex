@@ -580,7 +580,10 @@ struct PendingDynamicToolCall {
     params: DynamicToolCallParams,
 }
 
-async fn start_function_dynamic_tool_call(call_id: &str) -> Result<PendingDynamicToolCall> {
+async fn start_function_dynamic_tool_call(
+    call_id: &str,
+    dynamic_tool_timeout_ms: Option<u64>,
+) -> Result<PendingDynamicToolCall> {
     let tool_name = "demo_tool";
     let tool_args = json!({ "city": "Paris" });
     let tool_call_arguments = serde_json::to_string(&tool_args)?;
@@ -596,7 +599,13 @@ async fn start_function_dynamic_tool_call(call_id: &str) -> Result<PendingDynami
     let server = create_mock_responses_server_sequence_unchecked(response_sequence).await;
 
     let codex_home = TempDir::new()?;
-    MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
+    let mut mock_config = MockResponsesConfig::new(&server.uri());
+    if let Some(dynamic_tool_timeout_ms) = dynamic_tool_timeout_ms {
+        mock_config = mock_config.with_root_config(&format!(
+            "dynamic_tool_timeout_ms = {dynamic_tool_timeout_ms}"
+        ));
+    }
+    mock_config.write(codex_home.path())?;
     let config = load_default_config_for_test(&codex_home).await;
     let mut model_info =
         codex_core::test_support::construct_model_info_offline("mock-model", &config);
@@ -697,7 +706,7 @@ async fn dynamic_tool_call_round_trip_handles_content_items() -> Result<()> {
         server,
         request_id,
         params,
-    } = start_function_dynamic_tool_call(call_id).await?;
+    } = start_function_dynamic_tool_call(call_id, None).await?;
 
     let response_content_items = vec![
         DynamicToolCallOutputContentItem::InputText {
@@ -806,6 +815,56 @@ async fn dynamic_tool_call_round_trip_handles_content_items() -> Result<()> {
 }
 
 #[tokio::test]
+async fn dynamic_tool_call_times_out_and_allows_turn_to_complete() -> Result<()> {
+    let call_id = "dyn-call-timeout-1";
+    let PendingDynamicToolCall {
+        mut mcp,
+        server,
+        request_id: _,
+        params,
+    } = start_function_dynamic_tool_call(call_id, Some(25)).await?;
+
+    let completed = wait_for_dynamic_tool_completed(&mut mcp, call_id).await?;
+    assert_eq!(completed.thread_id, params.thread_id);
+    assert_eq!(completed.turn_id, params.turn_id);
+    let ThreadItem::DynamicToolCall {
+        status,
+        content_items,
+        success,
+        ..
+    } = completed.item
+    else {
+        panic!("expected dynamic tool call item");
+    };
+    assert_eq!(status, DynamicToolCallStatus::Failed);
+    assert_eq!(
+        content_items,
+        Some(vec![DynamicToolCallOutputContentItem::InputText {
+            text: "dynamic tool request timed out".to_string(),
+        }])
+    );
+    assert_eq!(success, Some(false));
+
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
+
+    let bodies = responses_bodies(&server).await?;
+    let payload = bodies
+        .iter()
+        .find_map(|body| function_call_output_payload(body, call_id))
+        .context("expected timed-out function_call_output in follow-up request")?;
+    assert_eq!(
+        payload,
+        FunctionCallOutputPayload::from_text("dynamic tool request timed out".to_string())
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn dynamic_tool_remote_image_response_becomes_model_visible_error() -> Result<()> {
     let call_id = "dyn-call-remote-image";
     let PendingDynamicToolCall {
@@ -813,7 +872,7 @@ async fn dynamic_tool_remote_image_response_becomes_model_visible_error() -> Res
         server,
         request_id,
         params,
-    } = start_function_dynamic_tool_call(call_id).await?;
+    } = start_function_dynamic_tool_call(call_id, None).await?;
 
     let response = DynamicToolCallResponse {
         content_items: vec![DynamicToolCallOutputContentItem::InputImage {
@@ -869,7 +928,7 @@ async fn dynamic_tool_remote_audio_response_becomes_model_visible_error() -> Res
         server,
         request_id,
         params,
-    } = start_function_dynamic_tool_call(call_id).await?;
+    } = start_function_dynamic_tool_call(call_id, None).await?;
 
     let response = DynamicToolCallResponse {
         content_items: vec![DynamicToolCallOutputContentItem::InputAudio {

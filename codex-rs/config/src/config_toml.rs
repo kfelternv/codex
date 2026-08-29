@@ -293,6 +293,11 @@ pub struct ConfigToml {
     /// server's configured `startup_timeout_sec` instead.
     pub mcp_optional_startup_grace_ms: Option<u64>,
 
+    /// Milliseconds to wait for a client response to a dynamic tool call.
+    ///
+    /// Defaults to 120000 (2 minutes).
+    pub dynamic_tool_timeout_ms: Option<u64>,
+
     /// User-defined provider entries that extend the built-in list. Built-in
     /// IDs cannot be overridden.
     #[serde(default, deserialize_with = "deserialize_model_providers")]
